@@ -1,4 +1,5 @@
 require "download_strategy"
+require "etc"
 require "json"
 require "net/http"
 require "uri"
@@ -6,11 +7,17 @@ require "uri"
 # 从**私有** GitHub 仓库的 release 下载资产。
 #
 # Homebrew 自带的下载策略只支持公开的 GitHub release，所以私有仓库要用这个自定义策略。
-# 认证顺序：
+#
+# 令牌来源（按顺序）：
 #   1. HOMEBREW_GITHUB_API_TOKEN
 #   2. GITHUB_TOKEN
-#   3. macOS 钥匙串里 `gh auth login` 存的凭据
-#   4. `gh auth token`
+#   3. 之前缓存在 brew cache 里的令牌
+#   4. macOS 钥匙串里 `gh auth login` 存的凭据
+#   5. `gh auth token`
+#
+# 注意：brew 的**下载子进程跑在 macOS 沙箱里**，读不到 ~/Library/Keychains，
+# 所以第 4、5 步只能在父进程里成功。父进程拿到令牌后会写进 brew cache，
+# 沙箱里的子进程再从 cache 读（cache 目录在沙箱里是可读可写的）。
 class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrategy
   USER_AGENT = "Homebrew/heed-tap".freeze
 
@@ -73,7 +80,7 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
     response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) { |http| http.request(request) }
     unless response.is_a?(Net::HTTPSuccess)
       raise CurlDownloadStrategyError,
-            "读不到 release #{@owner}/#{@repo}@#{@tag}: HTTP #{response.code}（需要对该私有仓库的读权限）"
+            "读不到 release #{@owner}/#{@repo}@#{@tag}: HTTP #{response.code}（令牌要能读这个私有仓库）"
     end
 
     assets = JSON.parse(response.body).fetch("assets", [])
@@ -88,32 +95,72 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
   def set_github_token
     @github_token = ENV["HOMEBREW_GITHUB_API_TOKEN"]
     @github_token = ENV["GITHUB_TOKEN"] if @github_token.to_s.empty?
-    @github_token = nil if @github_token.to_s.empty?
+    @github_token = read_cached_token if @github_token.to_s.empty?
+    @github_token = token_from_keychain if @github_token.to_s.empty?
+    @github_token = token_from_gh if @github_token.to_s.empty?
 
-    if @github_token.nil?
-      keychain = `/usr/bin/security find-generic-password -s "gh:github.com" -w 2>/dev/null`.strip
-      if keychain.start_with?("go-keyring-base64:")
-        @github_token = keychain.sub("go-keyring-base64:", "").unpack1("m").strip
-      elsif !keychain.empty?
-        @github_token = keychain
-      end
+    if @github_token.to_s.empty?
+      raise CurlDownloadStrategyError,
+            "需要 HOMEBREW_GITHUB_API_TOKEN 环境变量，或者先执行 `gh auth login`"
     end
 
-    if @github_token.nil?
-      ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", File.expand_path("~/.local/bin/gh")].each do |path|
-        next unless File.executable?(path)
+    # 父进程拿到的令牌存进 brew cache，沙箱里的下载子进程才能用。
+    write_cached_token
+  end
 
-        token = `#{path} auth token 2>/dev/null`.strip
-        unless token.empty?
-          @github_token = token
-          break
-        end
-      end
+  # brew cache 目录在下载沙箱里是可读可写的。
+  def token_cache_path
+    Pathname.new(HOMEBREW_CACHE.to_s) + "heed-github-token"
+  end
+
+  def read_cached_token
+    path = token_cache_path
+    return "" unless path.file?
+
+    path.read.strip
+  rescue SystemCallError
+    ""
+  end
+
+  def write_cached_token
+    path = token_cache_path
+    return if path.file? && path.read.strip == @github_token
+
+    path.dirname.mkpath
+    path.write(@github_token)
+    path.chmod(0o600)
+  rescue SystemCallError
+    nil
+  end
+
+  # 钥匙串里 `gh auth login` 存的凭据。
+  #
+  # brew 的下载子进程在沙箱里读不到钥匙串（报 Operation not permitted），
+  # 所以这一步通常只有父进程能成功。
+  def token_from_keychain
+    raw = `/usr/bin/security find-generic-password -s "gh:github.com" -w 2>/dev/null`.strip
+    return "" if raw.empty?
+
+    if raw.start_with?("go-keyring-base64:")
+      decoded = raw.sub("go-keyring-base64:", "").unpack1("m").strip
+      return decoded unless decoded.empty?
     end
 
-    return unless @github_token.nil?
+    raw
+  end
 
-    raise CurlDownloadStrategyError,
-          "需要 HOMEBREW_GITHUB_API_TOKEN 环境变量，或者先执行 `gh auth login`"
+  # 用 gh CLI 拿令牌：先找 PATH 里的 gh，再找几个常见安装位置。
+  def token_from_gh
+    candidates = ENV["PATH"].to_s.split(File::PATH_SEPARATOR).map { |dir| File.join(dir, "gh") }
+    candidates += ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", File.expand_path("~/.local/bin/gh")]
+
+    candidates.uniq.each do |path|
+      next unless File.executable?(path)
+
+      token = `#{path} auth token 2>/dev/null`.strip
+      return token unless token.empty?
+    end
+
+    ""
   end
 end
