@@ -1,6 +1,6 @@
-# narrino/homebrew
+# narrino/homebrew-tap
 
-narrino 组织的 Homebrew tap。
+narrino 组织的 Homebrew tap（`brew tap narrino/tap`）。
 
 | Formula | 说明 | 源码仓库 |
 | :--- | :--- | :--- |
@@ -11,7 +11,7 @@ narrino 组织的 Homebrew tap。
 ### 1. Tap 这个仓库
 
 ```bash
-brew tap narrino/homebrew
+brew tap narrino/tap
 ```
 
 ### 2. 认证（私有 release 需要）
@@ -33,7 +33,7 @@ export HOMEBREW_GITHUB_API_TOKEN="ghp_xxx"
 
 ```bash
 brew install heed
-brew install narrino/homebrew/heed   # 等价写法
+brew install narrino/tap/heed   # 等价写法
 ```
 
 ### 4. 验证
