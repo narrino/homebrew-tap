@@ -1,5 +1,4 @@
 require "download_strategy"
-require "etc"
 require "json"
 require "net/http"
 require "uri"
@@ -18,13 +17,27 @@ require "uri"
 # 注意：brew 的**下载子进程跑在 macOS 沙箱里**，读不到 ~/Library/Keychains，
 # 所以第 4、5 步只能在父进程里成功。父进程拿到令牌后会写进 brew cache，
 # 沙箱里的子进程再从 cache 读（cache 目录在沙箱里是可读可写的）。
+#
+# 缓存里的令牌过期时（GitHub 返回 401/403），会丢掉缓存重新取一次，不会卡死。
 class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrategy
   USER_AGENT = "Homebrew/heed-tap".freeze
+  TOKEN_CACHE_NAME = "heed-github-token".freeze
+  OPEN_TIMEOUT = 10
+  READ_TIMEOUT = 30
+
+  # GitHub 拒绝了令牌：可能是过期或被撤销。
+  class TokenRejected < CurlDownloadStrategyError; end
 
   def initialize(url, name, version, **meta)
     super
     parse_url_pattern
-    set_github_token
+    @github_token = resolve_token
+    if @github_token.to_s.empty?
+      raise CurlDownloadStrategyError,
+            "需要 HOMEBREW_GITHUB_API_TOKEN 环境变量，或者先执行 `gh auth login`"
+    end
+
+    write_cached_token(@github_token)
   end
 
   def parse_url_pattern
@@ -50,20 +63,15 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
   end
 
   def resolve_asset_url
-    uri = URI("https://api.github.com/repos/#{@owner}/#{@repo}/releases/assets/#{asset_id}")
-    request = Net::HTTP::Get.new(uri)
-    request["Accept"] = "application/octet-stream"
-    request["Authorization"] = "Bearer #{@github_token}"
-    request["User-Agent"] = USER_AGENT
-
-    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) { |http| http.request(request) }
+    response = github_get(
+      "/repos/#{@owner}/#{@repo}/releases/assets/#{asset_id}",
+      accept: "application/octet-stream"
+    )
     location = response["location"]
-    if location.nil?
-      raise CurlDownloadStrategyError,
-            "下载 #{@owner}/#{@repo}@#{@tag} 的 #{@filename} 失败: HTTP #{response.code}"
-    end
+    return location unless location.nil?
 
-    location
+    raise CurlDownloadStrategyError,
+          "下载 #{@owner}/#{@repo}@#{@tag} 的 #{@filename} 失败: HTTP #{response.code}"
   end
 
   def asset_id
@@ -71,13 +79,10 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
   end
 
   def resolve_asset_id
-    uri = URI("https://api.github.com/repos/#{@owner}/#{@repo}/releases/tags/#{@tag}")
-    request = Net::HTTP::Get.new(uri)
-    request["Accept"] = "application/vnd.github+json"
-    request["Authorization"] = "Bearer #{@github_token}"
-    request["User-Agent"] = USER_AGENT
-
-    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) { |http| http.request(request) }
+    response = github_get(
+      "/repos/#{@owner}/#{@repo}/releases/tags/#{@tag}",
+      accept: "application/vnd.github+json"
+    )
     unless response.is_a?(Net::HTTPSuccess)
       raise CurlDownloadStrategyError,
             "读不到 release #{@owner}/#{@repo}@#{@tag}: HTTP #{response.code}（令牌要能读这个私有仓库）"
@@ -85,32 +90,74 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
 
     assets = JSON.parse(response.body).fetch("assets", [])
     asset = assets.find { |item| item["name"] == @filename }
-    if asset.nil?
-      raise CurlDownloadStrategyError, "release #{@tag} 里没有资产 #{@filename}"
-    end
+    raise CurlDownloadStrategyError, "release #{@tag} 里没有资产 #{@filename}" if asset.nil?
 
     asset["id"]
   end
 
-  def set_github_token
-    @github_token = ENV["HOMEBREW_GITHUB_API_TOKEN"]
-    @github_token = ENV["GITHUB_TOKEN"] if @github_token.to_s.empty?
-    @github_token = read_cached_token if @github_token.to_s.empty?
-    @github_token = token_from_keychain if @github_token.to_s.empty?
-    @github_token = token_from_gh if @github_token.to_s.empty?
+  # 调 GitHub API。令牌被拒时换一个再试一次。
+  def github_get(path, accept:)
+    attempts = 0
+    begin
+      attempts += 1
+      response = request_json(path, accept: accept)
+      if [401, 403].include?(response.code.to_i)
+        raise TokenRejected, "GitHub 拒绝了令牌（HTTP #{response.code}）"
+      end
 
-    if @github_token.to_s.empty?
-      raise CurlDownloadStrategyError,
-            "需要 HOMEBREW_GITHUB_API_TOKEN 环境变量，或者先执行 `gh auth login`"
+      response
+    rescue TokenRejected
+      raise if attempts > 1
+
+      refresh_token
+      retry
     end
-
-    # 父进程拿到的令牌存进 brew cache，沙箱里的下载子进程才能用。
-    write_cached_token
   end
 
-  # brew cache 目录在下载沙箱里是可读可写的。
+  def request_json(path, accept:)
+    uri = URI("https://api.github.com#{path}")
+    request = Net::HTTP::Get.new(uri)
+    request["Accept"] = accept
+    request["Authorization"] = "Bearer #{@github_token}"
+    request["User-Agent"] = USER_AGENT
+
+    Net::HTTP.start(
+      uri.hostname, uri.port,
+      use_ssl: true, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT
+    ) { |http| http.request(request) }
+  end
+
+  def resolve_token
+    from_env = ENV["HOMEBREW_GITHUB_API_TOKEN"]
+    from_env = ENV["GITHUB_TOKEN"] if from_env.to_s.empty?
+    return from_env unless from_env.to_s.empty?
+
+    cached = read_cached_token
+    return cached unless cached.empty?
+
+    fresh = token_from_keychain
+    fresh = token_from_gh if fresh.empty?
+    fresh
+  end
+
+  # 缓存令牌失效后重新取：只走钥匙串和 gh，不再读缓存。
+  def refresh_token
+    drop_cached_token
+    fresh = token_from_keychain
+    fresh = token_from_gh if fresh.empty?
+    if fresh.empty?
+      raise CurlDownloadStrategyError,
+            "GitHub 令牌已失效，而且重新获取失败：先执行 `gh auth login`，" \
+            "或设置 HOMEBREW_GITHUB_API_TOKEN"
+    end
+
+    @github_token = fresh
+    write_cached_token(fresh)
+  end
+
+  # brew cache 目录在下载沙箱里是可读可写的，所以用它传递令牌。
   def token_cache_path
-    Pathname.new(HOMEBREW_CACHE.to_s) + "heed-github-token"
+    Pathname.new(HOMEBREW_CACHE.to_s) + TOKEN_CACHE_NAME
   end
 
   def read_cached_token
@@ -122,13 +169,22 @@ class CustomGitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrateg
     ""
   end
 
-  def write_cached_token
+  def write_cached_token(token)
+    return if token.to_s.empty?
+
     path = token_cache_path
-    return if path.file? && path.read.strip == @github_token
+    return if path.file? && path.read.strip == token
 
     path.dirname.mkpath
-    path.write(@github_token)
+    path.write(token)
     path.chmod(0o600)
+  rescue SystemCallError
+    nil
+  end
+
+  def drop_cached_token
+    path = token_cache_path
+    path.delete if path.file?
   rescue SystemCallError
     nil
   end
