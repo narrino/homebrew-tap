@@ -5,17 +5,17 @@ require_relative "../lib/custom_download_strategy"
 class Heed < Formula
   desc "有证据的 AI 编程经验库（当前只有 version 子命令）"
   homepage "https://github.com/narrino/heed"
-  version "0.1.2"
+  version "0.1.3"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/narrino/heed/releases/download/v#{version}/heed_#{version}_darwin_arm64.tar.gz",
           using: CustomGitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "e1b950ef4f9dbc825d1cd73fd901cedec1168e4dcca79dd93020eb9ef30016ff"
+      sha256 "4abcaf509fbf197a0cdb29e56a2c6bc0ddfbc9f92417bcb6859dd0693d7620c4"
     else
       url "https://github.com/narrino/heed/releases/download/v#{version}/heed_#{version}_darwin_amd64.tar.gz",
           using: CustomGitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "983c79875bfc1903c27f17099b54bd40b2f2a7c97ff16e3ec3701ad352ae20cc"
+      sha256 "54e46f0a52eb674229301b2bb3acb95c58c008da3f7b2e9d98975f0426b79a9f"
     end
   end
 
@@ -23,11 +23,11 @@ class Heed < Formula
     if Hardware::CPU.arm?
       url "https://github.com/narrino/heed/releases/download/v#{version}/heed_#{version}_linux_arm64.tar.gz",
           using: CustomGitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "b559f533ad21db5abf25fcab07b5a80967b4b288baba4fe22416a97c58e7b225"
+      sha256 "3e4ec6eeeb36f1737380ef8b03b0a7a7d3f72fbf14c41d2dae3d64f50df5884d"
     else
       url "https://github.com/narrino/heed/releases/download/v#{version}/heed_#{version}_linux_amd64.tar.gz",
           using: CustomGitHubPrivateRepositoryReleaseDownloadStrategy
-      sha256 "d34a3c0a465c1f4eaaa6c47af3e616ddd9a31025d6baf877b5b84fbdfb06cc51"
+      sha256 "31369117c7e2ba34f660172915b1b23372e462d975a5b9568967e0fdbc3395c4"
     end
   end
 
